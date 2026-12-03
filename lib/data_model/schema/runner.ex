@@ -12,12 +12,12 @@ defmodule DataModel.Schema.Runner do
     """
 
     require Logger
-    alias DataModel.Schema.{Generator, Migrator}
+    alias DataModel.Schema.{Generator, Introspector, Migrator}
     alias Pool.BigQuery
 
     @typedoc """
     Either an already-open ODBC connection, or the name of a `Pool.BigQuery`
-    pool to check a connection out of (and back into) for the migrate step.
+    pool to check a connection out of (and back into) for the whole run.
     """
     @type connection :: pid() | atom()
 
@@ -39,32 +39,7 @@ defmodule DataModel.Schema.Runner do
     """
     @spec run(connection(), module(), String.t(), String.t(), keyword()) :: :ok | {:error, {module(), pos_integer(), String.t()}}
     def run(connection, module, priv_dir, control_table, opts \\ []) when is_atom(module) do
-
-        Logger.info("[#{inspect(module)}] calculando el esquema deseado y comparándolo con el último snapshot...")
-
-        case Generator.generate(module, Keyword.put(opts, :priv_dir, priv_dir)) do
-            {:no_changes, business_key} ->
-                Logger.info("[#{business_key}] sin cambios de esquema")
-
-            {:generated, path} ->
-                Logger.info("[#{inspect(module)}] migración generada: #{path}")
-        end
-
-        Logger.info("[#{inspect(module)}] aplicando migraciones pendientes contra BigQuery...")
-
-        case migrate(connection, module, priv_dir, control_table, opts) do
-            {:ok, []} ->
-                Logger.info("[#{inspect(module)}] no había migraciones pendientes por aplicar")
-                :ok
-
-            {:ok, applied} ->
-                Logger.info("[#{inspect(module)}] migraciones aplicadas: #{inspect(applied)}")
-                :ok
-
-            {:error, version, reason} ->
-                Logger.error("[#{inspect(module)}] la migración #{version} falló: #{reason}")
-                {:error, {module, version, reason}}
-        end
+        with_pid(connection, fn pid -> run_with_pid(pid, module, priv_dir, control_table, opts) end)
     end
 
     @doc """
@@ -99,25 +74,72 @@ defmodule DataModel.Schema.Runner do
     ################
 
     #
-    # Dispatches `Migrator.migrate/5` on an already-open connection directly,
-    # or on one borrowed from (and returned to) a `Pool.BigQuery` pool.
+    # `run/5` on an already-open connection: checks whether the entity's table
+    # exists (so a table dropped by hand is generated again from scratch),
+    # generates, then migrates.
     #
     # ### Parameters:
-    #     - connection: `t:connection/0`.
+    #     - pid: Process. ODBC connection to BigQuery.
     #     - module: Atom.
     #     - priv_dir: String.t().
     #     - control_table: String.t().
     #     - opts: Keyword. See `run/5`.
     #
     # ### Returns:
-    #     - See `DataModel.Schema.Migrator.migrate/5`.
+    #     - See `run/5`.
     #
-    defp migrate(pid, module, priv_dir, control_table, opts) when is_pid(pid) do
-        Migrator.migrate(pid, module, priv_dir, control_table, opts)
+    defp run_with_pid(pid, module, priv_dir, control_table, opts) do
+        table = Introspector.table_id(module)
+        table_exists? = Migrator.table_exists?(pid, table)
+
+        if not table_exists? do
+            Logger.warning("[#{inspect(module)}] la tabla #{table} no existe en BigQuery")
+        end
+
+        Logger.info("[#{inspect(module)}] calculando el esquema deseado y comparándolo con el último snapshot...")
+
+        generate_opts = opts |> Keyword.put(:priv_dir, priv_dir) |> Keyword.put(:table_exists, table_exists?)
+
+        case Generator.generate(module, generate_opts) do
+            {:no_changes, business_key} ->
+                Logger.info("[#{business_key}] sin cambios de esquema")
+
+            {:generated, path} ->
+                Logger.info("[#{inspect(module)}] migración generada: #{path}")
+        end
+
+        Logger.info("[#{inspect(module)}] aplicando migraciones pendientes contra BigQuery...")
+
+        case Migrator.migrate(pid, module, priv_dir, control_table, opts) do
+            {:ok, []} ->
+                Logger.info("[#{inspect(module)}] no había migraciones pendientes por aplicar")
+                :ok
+
+            {:ok, applied} ->
+                Logger.info("[#{inspect(module)}] migraciones aplicadas: #{inspect(applied)}")
+                :ok
+
+            {:error, version, reason} ->
+                Logger.error("[#{inspect(module)}] la migración #{version} falló: #{reason}")
+                {:error, {module, version, reason}}
+        end
     end
 
-    defp migrate(pool_name, module, priv_dir, control_table, opts) when is_atom(pool_name) and not is_nil(pool_name) do
-        BigQuery.with_connection(pool_name, fn pid -> Migrator.migrate(pid, module, priv_dir, control_table, opts) end)
+    #
+    # Calls `fun` with an already-open connection, or with one borrowed from
+    # (and returned to) a `Pool.BigQuery` pool.
+    #
+    # ### Parameters:
+    #     - connection: `t:connection/0`.
+    #     - fun: (pid() -> result).
+    #
+    # ### Returns:
+    #     - `fun`'s result.
+    #
+    defp with_pid(pid, fun) when is_pid(pid), do: fun.(pid)
+
+    defp with_pid(pool_name, fun) when is_atom(pool_name) and not is_nil(pool_name) do
+        BigQuery.with_connection(pool_name, fun)
     end
 
 

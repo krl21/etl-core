@@ -127,6 +127,35 @@ defmodule DataModel.Schema.ControlTable do
         })
     end
 
+    @doc """
+    Records that `version` was skipped for `business_key`, because a later
+    pending migration creates the table from scratch (see
+    `DataModel.Schema.Migrator.migrate/5`).
+
+    ### Parameters:
+        - pid: Process. ODBC connection to BigQuery.
+        - control_table: String. Fully-qualified table name (`dataset.table`).
+        - business_key: Atom.
+        - version: pos_integer(). The skipped migration's number.
+        - entity_table: String. The entity's own BigQuery table name, for audit purposes.
+        - migration: Map. See `record_applied/7`.
+
+    ### Returns:
+        - :ok.
+    """
+    @spec record_skipped(pid(), String.t(), atom(), pos_integer(), String.t(), map()) :: :ok
+    def record_skipped(pid, control_table, business_key, version, entity_table, migration) do
+        insert_row(pid, control_table, %{
+            business_key: business_key,
+            version: version,
+            table_name: entity_table,
+            operations_count: 0,
+            migration: migration,
+            status: "skipped",
+            error_message: "Omitida: una migración posterior crea la tabla desde cero"
+        })
+    end
+
 
     ################
     ### Helper functions

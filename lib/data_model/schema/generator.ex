@@ -23,11 +23,22 @@ defmodule DataModel.Schema.Generator do
     `NULLABLE` instead (logging a warning); a column that was already `REQUIRED`
     and still is produces no operation at all, since nothing actually changed.
 
+    When the caller knows the entity's BigQuery table no longer exists (e.g. it
+    was dropped by hand) it passes `table_exists: false`. The last snapshot is
+    then ignored and a `:create_table` migration is generated from the current
+    desired schema, with every `:required` column kept as `REQUIRED` — the table
+    is created from scratch, so the previous migrations (and any later
+    alterations they applied) don't matter. The snapshot is overwritten with
+    that schema, so it matches the recreated table.
+
     ### Parameters:
         - module: Atom. A module implementing `Cleaning.CleanableTable` and `DataModel.Behaviour`.
         - opts: Keyword list.
             - `:priv_dir` (required). Path to the consuming project's `priv/schema_migrations` directory.
             - `:name` (optional). Slug used in the generated file name; derived from the first operation otherwise.
+            - `:table_exists` (optional, default `true`). `false` when the entity's BigQuery table is
+              known not to exist; see above. This module never checks it itself (it stays offline):
+              `DataModel.Schema.Runner` does, through `DataModel.Schema.Migrator.table_exists?/2`.
 
     ### Returns:
         - `{:no_changes, business_key}` if the desired schema is identical to the last snapshot.
@@ -39,7 +50,17 @@ defmodule DataModel.Schema.Generator do
         business_key = Introspector.business_key(module)
         dir = schema_dir(priv_dir, business_key)
 
-        previous = read_schema_snapshot(dir)
+        snapshot = read_schema_snapshot(dir)
+        recreate? = Keyword.get(opts, :table_exists, true) == false and snapshot != []
+
+        previous =
+            if recreate? do
+                Logger.warning("La tabla de #{business_key} no existe en BigQuery: se genera una migración para crearla desde cero")
+                []
+            else
+                snapshot
+            end
+
         desired = previous |> enforce_required_only_at_creation(Introspector.desired_schema(module))
         operations = Differ.diff(previous, desired)
 
@@ -50,6 +71,7 @@ defmodule DataModel.Schema.Generator do
             operations ->
                 File.mkdir_p!(dir)
                 version = next_version(dir)
+                opts = if recreate?, do: Keyword.put_new(opts, :name, "recreate_table"), else: opts
                 path = write_migration_file(dir, version, business_key, module, operations, opts)
                 write_schema_snapshot(dir, desired)
                 {:generated, path}

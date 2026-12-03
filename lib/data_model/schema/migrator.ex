@@ -23,10 +23,16 @@ defmodule DataModel.Schema.Migrator do
     alias DataModel.Schema.{Introspector, ControlTable, DdlBuilder}
 
     @migration_file_regex ~r/^(\d+)_/
+    @table_regex ~r/^[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+){1,2}$/
 
     @doc """
     Applies every pending migration for a single entity, in version order.
     Stops at the first failing migration.
+
+    If a pending migration creates the table (`:create_table`), the pending
+    migrations numbered below the last such one are not run: they would alter a
+    table that doesn't exist yet, and the `:create_table` already contains the
+    full schema. They are recorded in the control table with `status = "skipped"`.
 
     ### Parameters:
         - pid: Process. ODBC connection to BigQuery.
@@ -49,10 +55,20 @@ defmodule DataModel.Schema.Migrator do
         dir = Path.join(priv_dir, to_string(business_key))
         applied_version = ControlTable.last_applied_version(pid, control_table, business_key) || 0
 
-        dir
-        |> pending_migrations(applied_version)
-        |> Enum.reduce_while({:ok, []}, fn {version, path}, {:ok, applied_so_far} ->
-            case apply_migration(pid, control_table, business_key, entity_table, version, path, opts) do
+        {skipped, to_apply} =
+            dir
+            |> pending_migrations(applied_version)
+            |> Enum.map(fn {version, path} -> {version, load_migration(path)} end)
+            |> split_superseded()
+
+        Enum.each(skipped, fn {version, migration} ->
+            Logger.warning("Migración #{version} de #{business_key} omitida: una migración posterior crea la tabla desde cero")
+            ControlTable.record_skipped(pid, control_table, business_key, version, entity_table, migration)
+        end)
+
+        to_apply
+        |> Enum.reduce_while({:ok, []}, fn {version, migration}, {:ok, applied_so_far} ->
+            case run_migration(pid, control_table, business_key, entity_table, version, migration, opts) do
                 :ok -> {:cont, {:ok, [version | applied_so_far]}}
                 {:error, reason} -> {:halt, {:error, version, reason}}
             end
@@ -93,6 +109,37 @@ defmodule DataModel.Schema.Migrator do
             {:ok, results} -> {:ok, Enum.reverse(results)}
             error -> error
         end
+    end
+
+
+    @doc """
+    Checks whether a BigQuery table exists, through the dataset's
+    `INFORMATION_SCHEMA.TABLES`.
+
+    ### Parameters:
+        - pid: Process. ODBC connection to BigQuery.
+        - table: String. `dataset.table` or `project.dataset.table`.
+
+    ### Returns:
+        - Boolean.
+
+    ### Raises:
+        - ArgumentError. If `table` doesn't look like `dataset.table` (or `project.dataset.table`).
+        - The ODBC error, if the query fails (e.g. the dataset doesn't exist).
+    """
+    @spec table_exists?(pid(), String.t()) :: boolean()
+    def table_exists?(pid, table) when is_pid(pid) and is_binary(table) do
+        if not Regex.match?(@table_regex, table) do
+            raise ArgumentError, "Nombre de tabla inválido: #{inspect(table)}"
+        end
+
+        {dataset, [name]} = table |> String.split(".") |> Enum.split(-1)
+
+        query =
+            "SELECT table_name FROM `#{Enum.join(dataset, ".")}.INFORMATION_SCHEMA.TABLES` " <>
+            "WHERE table_name = '#{name}'"
+
+        EtlCore.Deps.odbc().select(pid, query) != []
     end
 
 
@@ -143,33 +190,61 @@ defmodule DataModel.Schema.Migrator do
     end
 
     #
-    # Loads a single migration file, builds its DDL statements and executes them
-    # in order, recording the outcome (applied or failed) in the control table.
+    # Loads a migration file's content.
     #
     # ### Parameters:
-    #     - pid: Process. ODBC connection to BigQuery.
-    #     - control_table: String.t(). Fully-qualified control table name (`dataset.table`).
-    #     - business_key: Atom.
-    #     - entity_table: String.t(). The entity's own BigQuery table name.
-    #     - version: pos_integer().
     #     - path: String.t(). Full path to the migration file.
-    #     - opts: Keyword list. See `migrate/5`.
     #
     # ### Returns:
-    #     - :ok.
-    #     - {:error, String.t()}. BigQuery's (or `DdlBuilder`'s) error message.
+    #     - Map. The migration (`version`, `business_key`, `table`, `generated_at`, `operations`).
     #
-    defp apply_migration(pid, control_table, business_key, entity_table, version, path, opts) do
+    defp load_migration(path) do
         {migration, _bindings} = Code.eval_file(path)
-        run_migration(pid, control_table, business_key, entity_table, version, migration, opts)
+        migration
     end
 
     #
+    # Splits the pending migrations (sorted by version) at the last one that
+    # creates the table: every migration before it is superseded, since the
+    # `:create_table` already holds the full schema and the earlier ones would
+    # alter a table that doesn't exist yet.
+    #
+    # ### Parameters:
+    #     - pending: [{pos_integer(), map()}]. `{version, migration}` pairs, sorted ascending.
+    #
+    # ### Returns:
+    #     - {skipped, to_apply}. Both `[{pos_integer(), map()}]`. `skipped` is `[]` when no
+    #       pending migration creates the table.
+    #
+    defp split_superseded(pending) do
+        last_create_index =
+            pending
+            |> Enum.with_index()
+            |> Enum.filter(fn {{_version, migration}, _index} -> creates_table?(migration) end)
+            |> List.last()
+
+        case last_create_index do
+            nil -> {[], pending}
+            {_pair, index} -> Enum.split(pending, index)
+        end
+    end
+
+    #
+    # Whether a migration contains a `:create_table` operation.
+    #
+    # ### Parameters:
+    #     - migration: Map.
+    #
+    # ### Returns:
+    #     - Boolean.
+    #
+    defp creates_table?(%{operations: operations}), do: Enum.any?(operations, &(&1.op == :create_table))
+
+    #
     # Builds and runs a migration's DDL statements, recording the outcome
-    # (applied or failed) in the control table. Split out from `apply_migration/7`
-    # so `migration` — needed either way, to record it for audit — is a function
-    # parameter and therefore visible from `rescue` too (a variable bound inside
-    # a `rescue`-guarded body is not).
+    # (applied or failed) in the control table. `migration` is a function
+    # parameter so it is visible from `rescue` too (a variable bound inside a
+    # `rescue`-guarded body is not), to record it for audit either way.
     #
     # ### Parameters:
     #     - pid: Process. ODBC connection to BigQuery.
