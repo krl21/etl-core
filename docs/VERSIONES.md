@@ -26,7 +26,7 @@ Este documento describe las versiones de `etl-core`, sus características princi
 
 ### Características Principales
 
-- **Migraciones de esquema de BigQuery**: el esquema de la tabla de BigQuery de cada entidad se calcula a partir de su `attr_list()` y los cambios se versionan en archivos de migración (`priv/schema_migrations/<business_key>/`) que se aplican automáticamente en BigQuery. Cada migración aplicada o fallida queda registrada en una tabla de control
+- **Migraciones de esquema de BigQuery**: el esquema de la tabla de BigQuery de cada entidad se calcula a partir de su `attr_list()` y los cambios se versionan en archivos de migración (`priv/schema_migrations/<business_key>/`) que se aplican automáticamente en BigQuery. Cada migración aplicada, fallida u omitida queda registrada en una tabla de control
 - **`Struct.InfoAttr` con `description` y `constraint`**: cada atributo puede declarar la descripción de su columna y si es `:nullable` (por defecto) o `:required`
 - **Dependencias externas mockeables**: ODBC, Postgres, el pool de Postgres, HTTP y AMQP se resuelven a través de `EtlCore.Deps` y cada una tiene su `behaviour`, de modo que en los tests se pueden reemplazar por dobles de `Mox`. En producción se siguen usando los módulos reales
 
@@ -49,9 +49,11 @@ El proceso tiene dos pasos: generar, que solo escribe archivos y no se conecta a
 7. **Aplicación** (`Migrator.migrate/5`):
    - Crea la tabla de control si no existe.
    - Lee la última versión con `status = "applied"` de la entidad y busca los archivos con número mayor, en orden.
+   - Si alguna de las pendientes crea la tabla (`:create_table`), las pendientes anteriores a la última de ellas no se ejecutan: modificarían una tabla que todavía no existe, y el `:create_table` ya trae el esquema completo. Quedan registradas con `status = "skipped"`.
    - Por cada archivo, construye y ejecuta las sentencias con `Connection.Odbc.execute/2` y registra el resultado en la tabla de control (`applied` o `failed` con el mensaje de BigQuery tal cual).
    - Se detiene en la primera migración que falle (y `migrate_all/5`, en la primera entidad que falle). No hay aprobación manual ni reintentos: lo que BigQuery rechace (p. ej. reducir un tipo con datos) queda registrado como error.
 8. **Tablas ya existentes** (`Generator.bootstrap/2`): para una entidad cuya tabla se creó a mano, escribe el `_schema.json` inicial sin generar migración ni tocar BigQuery. Todas las columnas quedan como `NULLABLE`, ya que no se puede saber si la columna real es `REQUIRED` y en una tabla existente no se puede cambiar. Se ejecuta una vez antes del primer `generate`; las entidades nuevas no lo necesitan.
+9. **Tabla eliminada a mano** (`Runner.run/5`): antes de generar, `Runner` revisa en `INFORMATION_SCHEMA.TABLES` si la tabla de la entidad existe (`Migrator.table_exists?/2`). Si no existe y la entidad ya tiene snapshot, le pasa `table_exists: false` a `Generator.generate/2`, que no compara contra el snapshot: genera `<n>_recreate_table.exs` con un `:create_table` del esquema actual del código, aunque no haya cambios. Los campos `:required` quedan como `REQUIRED`, porque la tabla se crea desde cero; no se toma nada de las migraciones anteriores, que pueden haber hecho varias alteraciones. El snapshot se reemplaza por ese esquema. Esta revisión solo la hace `Runner`: `Generator.generate/2` sin la opción y `mix schema.generate` siguen sin conectarse a BigQuery, y `Migrator.migrate/5` llamado directamente falla con el error de BigQuery si la tabla no existe.
 
 ### Nuevo en esta Versión
 
@@ -61,10 +63,10 @@ El proceso tiene dos pasos: generar, que solo escribe archivos y no se conecta a
 - `Introspector`: `desired_schema/1`, `to_bigquery_column/1`, `table_id/1` (tabla de `bigquery_config()`), `business_key/1`
 - `Differ.diff/2`: operaciones entre dos esquemas (puro, sin BigQuery)
 - `DdlBuilder.build/3`: operaciones → sentencias DDL agrupadas por lotes (solo construye strings)
-- `Generator`: `generate/2`, `generate_all/2`, `bootstrap/2`, `next_version/1`
-- `Migrator`: `migrate/5`, `migrate_all/5`
-- `ControlTable`: `ensure_exists!/2`, `last_applied_version/3`, `record_applied/7`, `record_failed/7`. Columnas de la tabla de control: `business_key`, `version`, `table_name`, `operations_count`, `migration` (JSON con el contenido completo del archivo de migración, también en los fallos), `applied_at`, `status`, `error_message`
-- `Runner`: `run/5` y `run_all/5` ejecutan `generate` y luego `migrate`, y dejan en el log cada paso. Aceptan un pid ODBC ya abierto o el nombre de un pool de `Pool.BigQuery` (p. ej. `:bigquery_pool`)
+- `Generator`: `generate/2` (con la opción `:table_exists`), `generate_all/2`, `bootstrap/2`, `next_version/1`
+- `Migrator`: `migrate/5`, `migrate_all/5`, `table_exists?/2`
+- `ControlTable`: `ensure_exists!/2`, `last_applied_version/3`, `record_applied/7`, `record_failed/7`, `record_skipped/6`. Columnas de la tabla de control: `business_key`, `version`, `table_name`, `operations_count`, `migration` (JSON con el contenido completo del archivo de migración, también en los fallos), `applied_at`, `status` (`applied`, `failed` o `skipped`), `error_message`
+- `Runner`: `run/5` y `run_all/5` revisan si la tabla existe, ejecutan `generate` y luego `migrate`, y dejan en el log cada paso. Usan una sola conexión para todo el proceso: un pid ODBC ya abierto o una tomada de un pool de `Pool.BigQuery` (p. ej. `:bigquery_pool`)
 - `EntityDiscovery`: `modules/1` lee la lista de entidades de `config :mi_app, :schema_migrations, modules: [...]`; `modules_from_registry/0` la toma de `Cleaning.CleanableTableRegistry`
 
 #### Mix tasks (nuevas; ver la nota sobre su estado)
