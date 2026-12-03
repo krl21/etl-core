@@ -36,6 +36,11 @@ defmodule DataModel.Schema.Generator do
         - opts: Keyword list.
             - `:priv_dir` (required). Path to the consuming project's `priv/schema_migrations` directory.
             - `:name` (optional). Slug used in the generated file name; derived from the first operation otherwise.
+            - `:min_version` (optional, default `1`). Lowest number the new migration may take. The
+              number is the highest of this and `next_version/1`. `DataModel.Schema.Runner` passes the
+              last version applied in the control table plus one, so a migration generated after the
+              local files were lost (e.g. a fresh `priv/schema_migrations`) is never numbered at or
+              below a version already applied, which `DataModel.Schema.Migrator` would ignore.
             - `:table_exists` (optional, default `true`). `false` when the entity's BigQuery table is
               known not to exist; see above. This module never checks it itself (it stays offline):
               `DataModel.Schema.Runner` does, through `DataModel.Schema.Migrator.table_exists?/2`.
@@ -70,7 +75,7 @@ defmodule DataModel.Schema.Generator do
 
             operations ->
                 File.mkdir_p!(dir)
-                version = next_version(dir)
+                version = max(next_version(dir), Keyword.get(opts, :min_version, 1))
                 opts = if recreate?, do: Keyword.put_new(opts, :name, "recreate_table"), else: opts
                 path = write_migration_file(dir, version, business_key, module, operations, opts)
                 write_schema_snapshot(dir, desired)

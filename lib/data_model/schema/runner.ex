@@ -12,7 +12,7 @@ defmodule DataModel.Schema.Runner do
     """
 
     require Logger
-    alias DataModel.Schema.{Generator, Introspector, Migrator}
+    alias DataModel.Schema.{ControlTable, Generator, Introspector, Migrator}
     alias Pool.BigQuery
 
     @typedoc """
@@ -75,7 +75,9 @@ defmodule DataModel.Schema.Runner do
 
     #
     # `run/5` on an already-open connection: checks whether the entity's table
-    # exists (so a table dropped by hand is generated again from scratch),
+    # exists (so a table dropped by hand is generated again from scratch) and
+    # the last version applied in the control table (so the new migration is
+    # numbered above it, even if the local migration files were lost),
     # generates, then migrates.
     #
     # ### Parameters:
@@ -96,9 +98,16 @@ defmodule DataModel.Schema.Runner do
             Logger.warning("[#{inspect(module)}] la tabla #{table} no existe en BigQuery")
         end
 
+        ControlTable.ensure_exists!(pid, control_table)
+        last_applied = ControlTable.last_applied_version(pid, control_table, Introspector.business_key(module)) || 0
+
         Logger.info("[#{inspect(module)}] calculando el esquema deseado y comparándolo con el último snapshot...")
 
-        generate_opts = opts |> Keyword.put(:priv_dir, priv_dir) |> Keyword.put(:table_exists, table_exists?)
+        generate_opts =
+            opts
+            |> Keyword.put(:priv_dir, priv_dir)
+            |> Keyword.put(:table_exists, table_exists?)
+            |> Keyword.put(:min_version, last_applied + 1)
 
         case Generator.generate(module, generate_opts) do
             {:no_changes, business_key} ->
