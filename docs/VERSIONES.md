@@ -34,26 +34,41 @@ Este documento describe las versiones de `etl-core`, sus características princi
 
 ### Lógica de las migraciones de esquema
 
-El proceso tiene dos pasos: generar, que solo escribe archivos y no se conecta a BigQuery, y migrar, que aplica esos archivos en BigQuery. `DataModel.Schema.Runner` ejecuta uno detrás del otro.
+El proceso tiene dos pasos: generar, que escribe los archivos de migración, y migrar, que los aplica en BigQuery. `DataModel.Schema.Runner` ejecuta los dos seguidos. Si la tabla ya existe, `Runner` lee antes sus columnas en BigQuery y la migración se calcula contra ellas (punto 3).
 
-1. **Esquema deseado** (`Introspector.desired_schema/1`): convierte cada `InfoAttr` de `attr_list()` en una columna `%{name, type, mode, description}`. El tipo sale de `TypeMapping` y el modo de `constraint`. Si un mismo `id` aparece dos veces con definiciones distintas (p. ej. entre subentidades), lanza un error; si son iguales, lo deja una sola vez.
-2. **Snapshot**: en `priv/schema_migrations/<business_key>/_schema.json` se guarda el último esquema generado. Los cambios se calculan contra este archivo; no se consulta a BigQuery el esquema real de la tabla.
-3. **Diferencias** (`Differ.diff/2`): compara el snapshot con el esquema deseado.
-   - Sin snapshot (entidad nueva): una única operación `:create_table` con todas las columnas.
+1. **Esquema deseado** (`Introspector.desired_schema/1`): cada `InfoAttr` de `attr_list()` se convierte en una columna `%{name, type, mode, description}`. El tipo sale de `TypeMapping` y el modo, de `constraint`. Si un mismo `id` aparece dos veces con definiciones distintas (p. ej. en dos subentidades), lanza un error; si las definiciones son iguales, lo deja una sola vez.
+2. **Comparación contra el snapshot** (`Differ.diff/2`): `priv/schema_migrations/<business_key>/_schema.json` guarda el último esquema generado. Se compara contra este archivo cuando no se conoce la tabla real, es decir, al llamar a `Generator.generate/2` sin `:live_schema` o al usar `mix schema.generate`.
+   - Sin snapshot (entidad nueva): una sola operación `:create_table` con todas las columnas.
    - Con snapshot: `:drop_column`, `:alter_column_type`, `:alter_column_mode`, `:alter_column_description` y `:add_column`, según lo que cambió.
    - Sin diferencias: no se genera nada.
-4. **Regla de `required`** (`Generator.generate/2`): BigQuery solo admite columnas `REQUIRED` al crear la tabla. Por eso, fuera de la creación, una columna nueva marcada `:required` o una existente que pasa de nullable a `:required` se guarda como `NULLABLE` y se registra un warning. Si la columna ya era `REQUIRED` en el snapshot y lo sigue siendo, no se genera ningún cambio.
-5. **Archivo de migración**: si hay operaciones, se escribe `<n>_<slug>.exs` (el número es el siguiente al de los archivos locales o, si se pasa `:min_version`, ese valor cuando es mayor; el slug se toma de `--name`/`:name` o de la primera operación) con un mapa `%{version, business_key, table, generated_at, operations}`, y se actualiza `_schema.json`. Estos archivos se versionan en git junto al proyecto.
-6. **Sentencias DDL** (`DdlBuilder.build/3`): agrupa las operaciones del mismo tipo en un solo `ALTER TABLE` con varias cláusulas, hasta `:batch_size` columnas por sentencia (50 por defecto), para no superar el límite de BigQuery de sentencias DDL seguidas sobre la misma tabla.
-   Las sentencias salen en este orden: `CREATE TABLE IF NOT EXISTS` (con todas las columnas `REQUIRED` y las `NULLABLE` que quepan; el resto va en `ADD COLUMN` adicionales), luego drops, cambios de tipo, de modo, de descripción y, al final, adds. Se usa la sintaxis DDL de BigQuery (`NOT NULL`, `DROP NOT NULL`, `SET DATA TYPE`, `SET OPTIONS(description=...)`). Pasar una columna existente a `REQUIRED` lanza un error, porque no existe DDL para hacerlo.
+3. **Comparación contra la tabla real** (`Runner.run/5`, `Differ.diff_live/2`): si la tabla existe, `Runner` lee sus columnas en `INFORMATION_SCHEMA.COLUMNS` con `Migrator.live_schema/2` (nombre, tipo, si es `REQUIRED` y si se usa para particionar o agrupar la tabla; las columnas ocultas como `_PARTITIONTIME` quedan fuera) y se las pasa a `Generator.generate/2` como `:live_schema`. En ese caso no se usa `_schema.json` y la migración solo incluye lo que difiere de la tabla:
+   - Columna de la entidad que no está en la tabla: `:add_column`. Si es `:required`, se agrega como `NULLABLE` (punto 4).
+   - Columna de la tabla que no está en la entidad: `:drop_column`. **La columna se borra con sus datos**, sin aprobación manual. Las columnas de particionado o clustering no se borran, porque BigQuery no lo permite; solo se registra un warning.
+   - Tipo base distinto: `:alter_column_type`. Los parámetros que informa BigQuery no cuentan: `STRING(10)` equivale a `STRING` y `NUMERIC(10, 2)` a `NUMERIC`. Si BigQuery rechaza el cambio, la migración falla con su error.
+   - Columna `REQUIRED` en la tabla y `NULLABLE` en la entidad: `:alter_column_mode` a `NULLABLE`.
+   - Las descripciones no se comparan.
+
+   Los nombres se comparan sin distinguir mayúsculas, igual que en BigQuery, y las operaciones llevan el nombre tal como está en la tabla. Si la tabla ya coincide con la entidad, no se genera migración, aunque `_schema.json` esté desactualizado.
+4. **Regla de `required`** (`Generator.generate/2`): BigQuery solo admite columnas `REQUIRED` al crear la tabla. Fuera de la creación, una columna nueva marcada `:required`, o una existente que pasa de nullable a `:required`, se guarda como `NULLABLE` y se registra un warning. Si la columna ya era `REQUIRED` y lo sigue siendo, no se genera ningún cambio.
+5. **Archivo de migración**: si hay operaciones, se escribe `<n>_<slug>.exs` con el mapa `%{version, business_key, table, generated_at, operations}` y se actualiza `_schema.json`.
+   - El número es el siguiente al de los archivos locales, o `:min_version` si es mayor.
+   - El slug sale de `--name`/`:name` o, si no se indica, de la primera operación.
+   - Si la migración se calculó contra la tabla real, al lado se guarda `<n>_bigquery_schema.json` con las columnas que tenía la tabla en ese momento.
+
+   Estos archivos se versionan en git junto al proyecto.
+6. **Sentencias DDL** (`DdlBuilder.build/3`): las operaciones del mismo tipo se agrupan en un solo `ALTER TABLE` con varias cláusulas, hasta `:batch_size` columnas por sentencia (50 por defecto). Así se envían menos sentencias seguidas sobre la misma tabla, que BigQuery limita.
+   El orden es: `CREATE TABLE IF NOT EXISTS` con todas las columnas `REQUIRED` y las `NULLABLE` que quepan (el resto va en `ADD COLUMN` aparte); después drops, cambios de tipo, de modo y de descripción; al final, adds. Las columnas se agregan con `ADD COLUMN IF NOT EXISTS`: si una ya existe, BigQuery la omite sin revisar su tipo y la migración no falla. La sintaxis es la DDL de BigQuery (`NOT NULL`, `DROP NOT NULL`, `SET DATA TYPE`, `SET OPTIONS(description=...)`). Pasar una columna existente a `REQUIRED` lanza un error, porque no hay DDL para hacerlo.
 7. **Aplicación** (`Migrator.migrate/5`):
    - Crea la tabla de control si no existe.
-   - Lee la última versión con `status = "applied"` de la entidad y busca los archivos con número mayor, en orden.
-   - Si alguna de las pendientes crea la tabla (`:create_table`), las pendientes anteriores a la última de ellas no se ejecutan: modificarían una tabla que todavía no existe, y el `:create_table` ya trae el esquema completo. Quedan registradas con `status = "skipped"`.
-   - Por cada archivo, construye y ejecuta las sentencias con `Connection.Odbc.execute/2` y registra el resultado en la tabla de control (`applied` o `failed` con el mensaje de BigQuery tal cual).
-   - Se detiene en la primera migración que falle (y `migrate_all/5`, en la primera entidad que falle). No hay aprobación manual ni reintentos: lo que BigQuery rechace (p. ej. reducir un tipo con datos) queda registrado como error.
-8. **Tablas ya existentes** (`Generator.bootstrap/2`): para una entidad cuya tabla se creó a mano, escribe el `_schema.json` inicial sin generar migración ni tocar BigQuery. Todas las columnas quedan como `NULLABLE`, ya que no se puede saber si la columna real es `REQUIRED` y en una tabla existente no se puede cambiar. Se ejecuta una vez antes del primer `generate`; las entidades nuevas no lo necesitan.
-9. **Tabla eliminada a mano** (`Runner.run/5`): antes de generar, `Runner` revisa en `INFORMATION_SCHEMA.TABLES` si la tabla de la entidad existe (`Migrator.table_exists?/2`). Si no existe y la entidad ya tiene snapshot, le pasa `table_exists: false` a `Generator.generate/2`, que no compara contra el snapshot: genera `<n>_recreate_table.exs` con un `:create_table` del esquema actual del código, aunque no haya cambios. Los campos `:required` quedan como `REQUIRED`, porque la tabla se crea desde cero; no se toma nada de las migraciones anteriores, que pueden haber hecho varias alteraciones. El snapshot se reemplaza por ese esquema. Además, `Runner` lee en la tabla de control la última versión aplicada de la entidad y le pasa `min_version: última + 1` al generador. Así, si los archivos locales se perdieron (p. ej. un `priv/schema_migrations` vacío en el pod), la migración nueva no queda numerada por debajo de una versión ya aplicada, que `Migrator` ignoraría. Esta revisión solo la hace `Runner`: `Generator.generate/2` sin la opción y `mix schema.generate` siguen sin conectarse a BigQuery, y `Migrator.migrate/5` llamado directamente falla con el error de BigQuery si la tabla no existe.
+   - Lee la última versión de la entidad con `status = "applied"` y toma, en orden, los archivos `<n>_<slug>.exs` con número mayor. Ignora el resto de la carpeta (`_schema.json`, `<n>_bigquery_schema.json`).
+   - Si alguna migración pendiente crea la tabla (`:create_table`), las pendientes anteriores a la última de ellas no se ejecutan, porque modificarían una tabla que aún no existe y el `:create_table` ya trae el esquema completo. Quedan registradas con `status = "skipped"`.
+   - Por cada archivo, construye las sentencias, las ejecuta con `Connection.Odbc.execute/2` y registra el resultado en la tabla de control: `applied`, o `failed` con el mensaje de BigQuery tal cual.
+   - Se detiene en la primera migración que falla; `migrate_all/5`, en la primera entidad que falla. No hay aprobación manual ni reintentos: lo que BigQuery rechace (p. ej. reducir un tipo con datos) queda registrado como error.
+8. **Línea base sin `Runner`** (`Generator.bootstrap/2`): escribe el `_schema.json` inicial de una entidad cuya tabla se creó a mano, sin generar migración ni conectarse a BigQuery. Todas las columnas quedan como `NULLABLE`, porque no se sabe si la columna real es `REQUIRED` y en una tabla existente no se puede cambiar. Solo se necesita si se genera sin `Runner`; con `Runner`, la tabla existente se compara contra sus columnas reales (punto 3).
+9. **Tabla eliminada a mano** (`Runner.run/5`): antes de generar, `Runner` consulta `INFORMATION_SCHEMA.TABLES` con `Migrator.table_exists?/2`.
+   - Si la tabla no existe y la entidad ya tiene snapshot, pasa `table_exists: false` a `Generator.generate/2`. El generador no compara contra el snapshot y escribe `<n>_recreate_table.exs`, un `:create_table` con el esquema actual del código, aunque no haya cambios. Los campos `:required` quedan como `REQUIRED`, porque la tabla se crea desde cero, y no se toma nada de las migraciones anteriores. El snapshot se reemplaza por ese esquema.
+   - `Runner` también lee la última versión aplicada en la tabla de control y pasa `min_version: última + 1`. Si los archivos locales se perdieron (p. ej. un `priv/schema_migrations` vacío en el pod), la migración nueva no queda numerada por debajo de una versión ya aplicada, que `Migrator` ignoraría.
+   - Estas revisiones solo las hace `Runner`. `Generator.generate/2` sin opciones y `mix schema.generate` no se conectan a BigQuery, y `Migrator.migrate/5` llamado directamente falla con el error de BigQuery si la tabla no existe.
 
 ### Nuevo en esta Versión
 
@@ -62,11 +77,12 @@ El proceso tiene dos pasos: generar, que solo escribe archivos y no se conecta a
 - `TypeMapping.resolve/1`: tipo de `InfoAttr` → tipo de BigQuery. `string → STRING`, `integer → INT64`, `float → FLOAT64`, `boolean → BOOL`, `timestamp → TIMESTAMP`, `date → DATE`, `time → TIME`, `datetime → DATETIME`, `decimal → NUMERIC`, `map → JSON`, `list → STRING`. Un tipo sin mapeo lanza error
 - `Introspector`: `desired_schema/1`, `to_bigquery_column/1`, `table_id/1` (tabla de `bigquery_config()`), `business_key/1`
 - `Differ.diff/2`: operaciones entre dos esquemas (puro, sin BigQuery)
+- `Differ.diff_live/2`: operaciones entre las columnas reales de la tabla y el esquema deseado (adds, drops, cambios de tipo y paso a `NULLABLE`)
 - `DdlBuilder.build/3`: operaciones → sentencias DDL agrupadas por lotes (solo construye strings)
-- `Generator`: `generate/2` (con las opciones `:table_exists` y `:min_version`), `generate_all/2`, `bootstrap/2`, `next_version/1`
-- `Migrator`: `migrate/5`, `migrate_all/5`, `table_exists?/2`
+- `Generator`: `generate/2` (con las opciones `:table_exists`, `:min_version` y `:live_schema`), `generate_all/2`, `bootstrap/2`, `next_version/1`
+- `Migrator`: `migrate/5`, `migrate_all/5`, `table_exists?/2`, `live_schema/2`
 - `ControlTable`: `ensure_exists!/2`, `last_applied_version/3`, `record_applied/7`, `record_failed/7`, `record_skipped/6`. Columnas de la tabla de control: `business_key`, `version`, `table_name`, `operations_count`, `migration` (JSON con el contenido completo del archivo de migración, también en los fallos), `applied_at`, `status` (`applied`, `failed` o `skipped`), `error_message`
-- `Runner`: `run/5` y `run_all/5` revisan si la tabla existe y cuál es la última versión aplicada, ejecutan `generate` y luego `migrate`, y dejan en el log cada paso. Usan una sola conexión para todo el proceso: un pid ODBC ya abierto o una tomada de un pool de `Pool.BigQuery` (p. ej. `:bigquery_pool`)
+- `Runner`: `run/5` y `run_all/5` revisan si la tabla existe (y, si existe, leen sus columnas reales) y cuál es la última versión aplicada, ejecutan `generate` y luego `migrate`, y dejan en el log cada paso. Usan una sola conexión para todo el proceso: un pid ODBC ya abierto o una tomada de un pool de `Pool.BigQuery` (p. ej. `:bigquery_pool`)
 - `EntityDiscovery`: `modules/1` lee la lista de entidades de `config :mi_app, :schema_migrations, modules: [...]`; `modules_from_registry/0` la toma de `Cleaning.CleanableTableRegistry`
 
 #### Mix tasks (nuevas; ver la nota sobre su estado)
@@ -109,20 +125,20 @@ El proceso tiene dos pasos: generar, que solo escribe archivos y no se conecta a
    - Declarar las entidades: `config :mi_app, :schema_migrations, modules: [MiApp.Entity.Record, ...]`
    - Declarar la tabla de control: `config :mi_app, :bigquery, table: [schema_migrations: "dataset.schema_migrations"]`
    - Opcional: agregar `description` y `constraint` a los `InfoAttr`
-   - Para entidades cuya tabla ya existe en BigQuery, ejecutar primero el bootstrap
+   - Con `Runner`, las entidades cuya tabla ya existe no necesitan bootstrap: la primera migración se calcula contra la tabla real. Antes de desplegar, revisar qué columnas de la tabla no están en la entidad, porque se van a borrar
    - Ejecutar desde el código (las mix tasks están pendientes de corrección):
 ```elixir
 priv_dir = Path.join(File.cwd!(), "priv/schema_migrations")
 control_table = "dataset.schema_migrations"
 
-# Solo para tablas ya existentes, una vez por entidad
+# Solo para tablas ya existentes y si se genera sin Runner, una vez por entidad
 DataModel.Schema.Generator.bootstrap(MiApp.Entity.Record, priv_dir: priv_dir)
 
 # Generar y aplicar (pid ODBC o nombre de pool de Pool.BigQuery)
 DataModel.Schema.Runner.run(:bigquery_pool, MiApp.Entity.Record, priv_dir, control_table)
 DataModel.Schema.Runner.run_all(:bigquery_pool, [MiApp.Entity.Record, MiApp.Entity.Task], priv_dir, control_table)
 ```
-   - Hacer commit de los archivos de `priv/schema_migrations/` y desplegarlos con el ETL. Si la carpeta llega vacía, las tablas que ya existen reciben un snapshot armado desde el código en vez del de `bootstrap`, y puede no coincidir con la tabla real
+   - Hacer commit de los archivos de `priv/schema_migrations/` y desplegarlos con el ETL. Si la carpeta llega vacía, `Runner` compara igual las tablas existentes contra sus columnas reales. Sin `Runner`, esas tablas reciben un snapshot armado desde el código en lugar del de `bootstrap`, que puede no coincidir con la tabla real
 
 ---
 
