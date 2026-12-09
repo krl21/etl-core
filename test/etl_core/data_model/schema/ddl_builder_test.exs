@@ -20,7 +20,7 @@ defmodule DataModel.Schema.DdlBuilderTest do
         column = %{name: "email", type: "STRING", mode: "NULLABLE", description: nil}
 
         assert DdlBuilder.build(@table, [%{op: :add_column, column: column}]) == [
-            "ALTER TABLE #{@table} ADD COLUMN email STRING"
+            "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS email STRING"
         ]
     end
 
@@ -91,7 +91,7 @@ defmodule DataModel.Schema.DdlBuilderTest do
 
         assert DdlBuilder.build(@table, operations) == [
             "ALTER TABLE #{@table} DROP COLUMN obsoleto",
-            "ALTER TABLE #{@table} ADD COLUMN nuevo STRING"
+            "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS nuevo STRING"
         ]
     end
 
@@ -100,9 +100,9 @@ defmodule DataModel.Schema.DdlBuilderTest do
             ops = for n <- 1..5, do: %{op: :add_column, column: %{name: "c#{n}", type: "STRING", mode: "NULLABLE", description: nil}}
 
             assert DdlBuilder.build(@table, ops, batch_size: 2) == [
-                "ALTER TABLE #{@table} ADD COLUMN c1 STRING, ADD COLUMN c2 STRING",
-                "ALTER TABLE #{@table} ADD COLUMN c3 STRING, ADD COLUMN c4 STRING",
-                "ALTER TABLE #{@table} ADD COLUMN c5 STRING"
+                "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS c1 STRING, ADD COLUMN IF NOT EXISTS c2 STRING",
+                "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS c3 STRING, ADD COLUMN IF NOT EXISTS c4 STRING",
+                "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS c5 STRING"
             ]
         end
 
@@ -120,8 +120,8 @@ defmodule DataModel.Schema.DdlBuilderTest do
 
             assert DdlBuilder.build(@table, [%{op: :create_table, columns: columns}], batch_size: 2) == [
                 "CREATE TABLE IF NOT EXISTS #{@table} (c1 STRING, c2 STRING)",
-                "ALTER TABLE #{@table} ADD COLUMN c3 STRING, ADD COLUMN c4 STRING",
-                "ALTER TABLE #{@table} ADD COLUMN c5 STRING"
+                "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS c3 STRING, ADD COLUMN IF NOT EXISTS c4 STRING",
+                "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS c5 STRING"
             ]
         end
 
@@ -135,7 +135,7 @@ defmodule DataModel.Schema.DdlBuilderTest do
 
             assert DdlBuilder.build(@table, [%{op: :create_table, columns: columns}], batch_size: 2) == [
                 "CREATE TABLE IF NOT EXISTS #{@table} (req1 STRING NOT NULL, req2 STRING NOT NULL, req3 STRING NOT NULL)",
-                "ALTER TABLE #{@table} ADD COLUMN opt1 STRING"
+                "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS opt1 STRING"
             ]
         end
 
@@ -144,7 +144,7 @@ defmodule DataModel.Schema.DdlBuilderTest do
 
             assert [first, second] = DdlBuilder.build(@table, ops)
             assert first |> String.split(", ") |> length() == 50
-            assert second == "ALTER TABLE #{@table} ADD COLUMN c51 STRING"
+            assert second == "ALTER TABLE #{@table} ADD COLUMN IF NOT EXISTS c51 STRING"
         end
     end
 end

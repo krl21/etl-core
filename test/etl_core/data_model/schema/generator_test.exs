@@ -113,6 +113,52 @@ defmodule DataModel.Schema.GeneratorTest do
         assert length(migration_files(priv_dir)) == 1
     end
 
+    test "table_exists: false with no changes generates a create_table from the current schema, keeping :required", %{priv_dir: priv_dir} do
+        set_attrs([%InfoAttr{id: :nombre, type: :string}])
+        assert {:generated, _path} = Generator.generate(FakeEntity, priv_dir: priv_dir)
+
+        # :required added later: downgraded to NULLABLE while the table exists.
+        set_attrs([%InfoAttr{id: :nombre, type: :string}, %InfoAttr{id: :email, type: :string, constraint: :required}])
+        capture_log(fn -> assert {:generated, _path} = Generator.generate(FakeEntity, priv_dir: priv_dir) end)
+
+        # The table was dropped by hand: nothing changed in code, but it must be created again.
+        {result, log} = capture_result(fn -> Generator.generate(FakeEntity, priv_dir: priv_dir, table_exists: false) end)
+
+        assert {:generated, path} = result
+        assert log =~ "no existe en BigQuery"
+        assert Path.basename(path) == "3_recreate_table.exs"
+
+        {migration, _bindings} = Code.eval_file(path)
+        assert migration.operations == [
+            %{op: :create_table, columns: [
+                %{name: "nombre", type: "STRING", mode: "NULLABLE", description: nil},
+                %{name: "email", type: "STRING", mode: "REQUIRED", description: nil}
+            ]}
+        ]
+
+        # The snapshot now matches the recreated table, so the next run has nothing to do.
+        assert {:no_changes, :fake_entity} = Generator.generate(FakeEntity, priv_dir: priv_dir)
+    end
+
+    test "table_exists: false on a brand-new entity is just its normal first create_table", %{priv_dir: priv_dir} do
+        set_attrs([%InfoAttr{id: :nombre, type: :string}])
+
+        assert {:generated, path} = Generator.generate(FakeEntity, priv_dir: priv_dir, table_exists: false)
+        assert Path.basename(path) == "1_create_table.exs"
+    end
+
+    test ":min_version numbers the migration above versions already applied, even without local files", %{priv_dir: priv_dir} do
+        set_attrs([%InfoAttr{id: :nombre, type: :string}])
+
+        assert {:generated, path} = Generator.generate(FakeEntity, priv_dir: priv_dir, min_version: 5)
+        assert Path.basename(path) == "5_create_table.exs"
+
+        # Local files win when they are already ahead.
+        set_attrs([%InfoAttr{id: :nombre, type: :string}, %InfoAttr{id: :email, type: :string}])
+        assert {:generated, path} = Generator.generate(FakeEntity, priv_dir: priv_dir, min_version: 2)
+        assert Path.basename(path) == "6_add_column_email.exs"
+    end
+
     test "bootstrap/2 writes the schema snapshot without generating a migration file", %{priv_dir: priv_dir} do
         set_attrs([%InfoAttr{id: :nombre, type: :string, constraint: :required}])
 

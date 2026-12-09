@@ -144,7 +144,7 @@ defmodule DataModel.Schema.DdlBuilder do
     end
 
     defp build_statement(table_name, {:add_column, ops}) do
-        clauses = Enum.map_join(ops, ", ", fn %{column: column} -> "ADD COLUMN #{column_clause(column)}" end)
+        clauses = Enum.map_join(ops, ", ", fn %{column: column} -> "ADD COLUMN IF NOT EXISTS #{column_clause(column)}" end)
         "ALTER TABLE #{table_name} #{clauses}"
     end
 
