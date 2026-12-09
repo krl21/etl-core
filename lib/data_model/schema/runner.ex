@@ -75,10 +75,11 @@ defmodule DataModel.Schema.Runner do
 
     #
     # `run/5` on an already-open connection: checks whether the entity's table
-    # exists (so a table dropped by hand is generated again from scratch) and
-    # the last version applied in the control table (so the new migration is
-    # numbered above it, even if the local migration files were lost),
-    # generates, then migrates.
+    # exists (so a table dropped by hand is generated again from scratch), reads
+    # its current columns when it does (so the migration is computed against the
+    # real table, not the local snapshot), and the last version applied in the
+    # control table (so the new migration is numbered above it, even if the
+    # local migration files were lost), generates, then migrates.
     #
     # ### Parameters:
     #     - pid: Process. ODBC connection to BigQuery.
@@ -103,10 +104,13 @@ defmodule DataModel.Schema.Runner do
 
         Logger.info("[#{inspect(module)}] calculando el esquema deseado y comparándolo con el último snapshot...")
 
+        live_schema = if table_exists?, do: Migrator.live_schema(pid, table), else: nil
+
         generate_opts =
             opts
             |> Keyword.put(:priv_dir, priv_dir)
             |> Keyword.put(:table_exists, table_exists?)
+            |> Keyword.put(:live_schema, live_schema)
             |> Keyword.put(:min_version, last_applied + 1)
 
         case Generator.generate(module, generate_opts) do
