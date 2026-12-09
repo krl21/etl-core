@@ -44,6 +44,13 @@ defmodule DataModel.Schema.Generator do
             - `:table_exists` (optional, default `true`). `false` when the entity's BigQuery table is
               known not to exist; see above. This module never checks it itself (it stays offline):
               `DataModel.Schema.Runner` does, through `DataModel.Schema.Migrator.table_exists?/2`.
+            - `:live_schema` (optional). The current columns of the entity's BigQuery table, as
+              returned by `DataModel.Schema.Migrator.live_schema/2`, when the table exists.
+              `DataModel.Schema.Runner` passes it. When given (and not empty), the desired schema is
+              compared against the real table with `DataModel.Schema.Differ.diff_live/2` instead of
+              against `_schema.json`, so the migration only adds, drops or retypes what really
+              differs, and those columns are written next to the migration as
+              `<version>_bigquery_schema.json`. Ignored when `:table_exists` is `false`.
 
     ### Returns:
         - `{:no_changes, business_key}` if the desired schema is identical to the last snapshot.
@@ -55,19 +62,8 @@ defmodule DataModel.Schema.Generator do
         business_key = Introspector.business_key(module)
         dir = schema_dir(priv_dir, business_key)
 
-        snapshot = read_schema_snapshot(dir)
-        recreate? = Keyword.get(opts, :table_exists, true) == false and snapshot != []
-
-        previous =
-            if recreate? do
-                Logger.warning("La tabla de #{business_key} no existe en BigQuery: se genera una migración para crearla desde cero")
-                []
-            else
-                snapshot
-            end
-
-        desired = previous |> enforce_required_only_at_creation(Introspector.desired_schema(module))
-        operations = Differ.diff(previous, desired)
+        live_schema = live_schema_option(opts)
+        {desired, operations, opts} = compute_operations(module, business_key, dir, live_schema, opts)
 
         case operations do
             [] ->
@@ -76,9 +72,9 @@ defmodule DataModel.Schema.Generator do
             operations ->
                 File.mkdir_p!(dir)
                 version = max(next_version(dir), Keyword.get(opts, :min_version, 1))
-                opts = if recreate?, do: Keyword.put_new(opts, :name, "recreate_table"), else: opts
                 path = write_migration_file(dir, version, business_key, module, operations, opts)
                 write_schema_snapshot(dir, desired)
+                if live_schema, do: write_live_schema(dir, version, live_schema)
                 {:generated, path}
         end
     end
@@ -180,6 +176,80 @@ defmodule DataModel.Schema.Generator do
     #     - String.t().
     #
     defp schema_dir(priv_dir, business_key), do: Path.join(priv_dir, to_string(business_key))
+
+    #
+    # Reads `:live_schema`, treating a missing, empty or (with `table_exists: false`)
+    # irrelevant value as `nil`.
+    #
+    # ### Parameters:
+    #     - opts: Keyword list. See `generate/2`.
+    #
+    # ### Returns:
+    #     - [map()] | nil.
+    #
+    defp live_schema_option(opts) do
+        case {Keyword.get(opts, :table_exists, true), Keyword.get(opts, :live_schema)} do
+            {false, _} -> nil
+            {_, [_ | _] = live_schema} -> live_schema
+            _ -> nil
+        end
+    end
+
+    #
+    # Computes the desired schema and the operations to reach it: against the
+    # real table when its columns are known, otherwise against `_schema.json`
+    # (or from scratch, when the table no longer exists).
+    #
+    # ### Parameters:
+    #     - module: Atom.
+    #     - business_key: Atom.
+    #     - dir: String.t(). The entity's migrations directory.
+    #     - live_schema: [map()] | nil.
+    #     - opts: Keyword list. See `generate/2`.
+    #
+    # ### Returns:
+    #     - {desired, operations, opts}. `opts` may gain a default `:name`.
+    #
+    defp compute_operations(module, business_key, _dir, [_ | _] = live_schema, opts) do
+        Logger.info("[#{business_key}] comparando la entidad con las #{length(live_schema)} columnas de la tabla en BigQuery")
+
+        desired = enforce_required_only_at_creation(live_schema, Introspector.desired_schema(module))
+        {desired, Differ.diff_live(live_schema, desired), opts}
+    end
+
+    defp compute_operations(module, business_key, dir, nil, opts) do
+        snapshot = read_schema_snapshot(dir)
+        recreate? = Keyword.get(opts, :table_exists, true) == false and snapshot != []
+
+        previous =
+            if recreate? do
+                Logger.warning("La tabla de #{business_key} no existe en BigQuery: se genera una migración para crearla desde cero")
+                []
+            else
+                snapshot
+            end
+
+        desired = enforce_required_only_at_creation(previous, Introspector.desired_schema(module))
+        opts = if recreate?, do: Keyword.put_new(opts, :name, "recreate_table"), else: opts
+        {desired, Differ.diff(previous, desired), opts}
+    end
+
+    #
+    # Writes the real table's columns, as read when the migration was computed,
+    # next to the migration file.
+    #
+    # ### Parameters:
+    #     - dir: String.t(). The entity's migrations directory.
+    #     - version: pos_integer(). The migration's number.
+    #     - live_schema: [map()].
+    #
+    # ### Returns:
+    #     - :ok.
+    #
+    defp write_live_schema(dir, version, live_schema) do
+        path = Path.join(dir, "#{version}_bigquery_schema.json")
+        File.write!(path, Jason.encode!(live_schema, pretty: true))
+    end
 
     #
     # Downgrades a `REQUIRED` column to `NULLABLE` unless this is the entity's

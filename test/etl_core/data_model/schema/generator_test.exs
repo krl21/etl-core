@@ -182,4 +182,72 @@ defmodule DataModel.Schema.GeneratorTest do
             0 -> flunk("expected fun to produce a result")
         end
     end
+    describe ":live_schema" do
+        defp live(name, type, mode \\ "NULLABLE"),
+            do: %{name: name, type: type, mode: mode, partitioning: false, clustering: false}
+
+        test "an existing table without snapshot only gets the columns it lacks", %{priv_dir: priv_dir} do
+            set_attrs([%InfoAttr{id: :nombre, type: :string}, %InfoAttr{id: :creador, type: :string}])
+            table = [live("nombre", "STRING")]
+
+            assert {:generated, path} = Generator.generate(FakeEntity, priv_dir: priv_dir, live_schema: table)
+            assert Path.basename(path) == "1_add_column_creador.exs"
+
+            {migration, _bindings} = Code.eval_file(path)
+            assert migration.operations == [
+                %{op: :add_column, column: %{name: "creador", type: "STRING", mode: "NULLABLE", description: nil}}
+            ]
+
+            saved = priv_dir |> Path.join("fake_entity/1_bigquery_schema.json") |> File.read!() |> Jason.decode!(keys: :atoms)
+            assert saved == table
+        end
+
+        test "the real table wins over a stale snapshot", %{priv_dir: priv_dir} do
+            set_attrs([%InfoAttr{id: :nombre, type: :string}, %InfoAttr{id: :creador, type: :string}])
+            assert {:generated, _} = Generator.generate(FakeEntity, priv_dir: priv_dir)
+
+            table = [live("nombre", "STRING"), live("sobrante", "INT64")]
+
+            assert {:generated, path} =
+                Generator.generate(FakeEntity, priv_dir: priv_dir, live_schema: table, min_version: 2)
+
+            {migration, _bindings} = Code.eval_file(path)
+            assert migration.version == 2
+            assert migration.operations == [
+                %{op: :drop_column, name: "sobrante"},
+                %{op: :add_column, column: %{name: "creador", type: "STRING", mode: "NULLABLE", description: nil}}
+            ]
+        end
+
+        test "a table that already matches produces no migration nor schema file", %{priv_dir: priv_dir} do
+            set_attrs([%InfoAttr{id: :nombre, type: :string}])
+
+            assert {:no_changes, :fake_entity} =
+                Generator.generate(FakeEntity, priv_dir: priv_dir, live_schema: [live("nombre", "STRING")])
+
+            assert migration_files(priv_dir) == []
+            refute File.exists?(Path.join(priv_dir, "fake_entity/1_bigquery_schema.json"))
+        end
+
+        test "a new :required column is added as NULLABLE", %{priv_dir: priv_dir} do
+            set_attrs([%InfoAttr{id: :nombre, type: :string}, %InfoAttr{id: :id, type: :string, constraint: :required}])
+
+            capture_log(fn ->
+                assert {:generated, path} =
+                    Generator.generate(FakeEntity, priv_dir: priv_dir, live_schema: [live("nombre", "STRING")])
+
+                {migration, _bindings} = Code.eval_file(path)
+                assert [%{op: :add_column, column: %{name: "id", mode: "NULLABLE"}}] = migration.operations
+            end)
+        end
+
+        test "is ignored when table_exists is false", %{priv_dir: priv_dir} do
+            set_attrs([%InfoAttr{id: :nombre, type: :string}])
+
+            assert {:generated, path} =
+                Generator.generate(FakeEntity, priv_dir: priv_dir, table_exists: false, live_schema: [live("x", "STRING")])
+
+            assert Path.basename(path) == "1_create_table.exs"
+        end
+    end
 end
