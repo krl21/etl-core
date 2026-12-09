@@ -22,7 +22,7 @@ defmodule DataModel.Schema.Migrator do
     require Logger
     alias DataModel.Schema.{Introspector, ControlTable, DdlBuilder}
 
-    @migration_file_regex ~r/^(\d+)_/
+    @migration_file_regex ~r/^(\d+)_.*\.exs$/
     @table_regex ~r/^[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+){1,2}$/
 
     @doc """
@@ -129,17 +129,55 @@ defmodule DataModel.Schema.Migrator do
     """
     @spec table_exists?(pid(), String.t()) :: boolean()
     def table_exists?(pid, table) when is_pid(pid) and is_binary(table) do
-        if not Regex.match?(@table_regex, table) do
-            raise ArgumentError, "Nombre de tabla inválido: #{inspect(table)}"
-        end
-
-        {dataset, [name]} = table |> String.split(".") |> Enum.split(-1)
+        {dataset, name} = split_table!(table)
 
         query =
-            "SELECT table_name FROM `#{Enum.join(dataset, ".")}.INFORMATION_SCHEMA.TABLES` " <>
+            "SELECT table_name FROM `#{dataset}.INFORMATION_SCHEMA.TABLES` " <>
             "WHERE table_name = '#{name}'"
 
         EtlCore.Deps.odbc().select(pid, query) != []
+    end
+
+    @doc """
+    Reads the current columns of a BigQuery table that exists, through the
+    dataset's `INFORMATION_SCHEMA.COLUMNS`, in the table's own column order.
+    Hidden pseudo-columns (`_PARTITIONTIME`, `_PARTITIONDATE`) are left out.
+
+    ### Parameters:
+        - pid: Process. ODBC connection to BigQuery.
+        - table: String. `dataset.table` or `project.dataset.table`.
+
+    ### Returns:
+        - [map()]. One `%{name, type, mode, partitioning, clustering}` per column: `type`
+          as BigQuery reports it (e.g. `"STRING"`, `"NUMERIC(10, 2)"`), `mode` `"REQUIRED"` or
+          `"NULLABLE"`, and whether the column partitions or clusters the table. `[]` if the
+          table doesn't exist.
+
+    ### Raises:
+        - ArgumentError. If `table` doesn't look like `dataset.table` (or `project.dataset.table`).
+        - The ODBC error, if the query fails.
+    """
+    @spec live_schema(pid(), String.t()) :: [map()]
+    def live_schema(pid, table) when is_pid(pid) and is_binary(table) do
+        {dataset, name} = split_table!(table)
+
+        query =
+            "SELECT column_name, data_type, is_nullable, is_partitioning_column, clustering_ordinal_position " <>
+            "FROM `#{dataset}.INFORMATION_SCHEMA.COLUMNS` " <>
+            "WHERE table_name = '#{name}' AND is_hidden = 'NO' " <>
+            "ORDER BY ordinal_position"
+
+        pid
+        |> EtlCore.Deps.odbc().select(query)
+        |> Enum.map(fn row ->
+            %{
+                name: Keyword.fetch!(row, :column_name),
+                type: Keyword.fetch!(row, :data_type),
+                mode: if(Keyword.get(row, :is_nullable) == "NO", do: "REQUIRED", else: "NULLABLE"),
+                partitioning: Keyword.get(row, :is_partitioning_column) == "YES",
+                clustering: Keyword.get(row, :clustering_ordinal_position) != nil
+            }
+        end)
     end
 
 
@@ -148,8 +186,31 @@ defmodule DataModel.Schema.Migrator do
     ################
 
     #
-    # Lists migration files in `dir` numbered above `applied_version`, sorted
-    # ascending.
+    # Validates a table name and splits it into its dataset (with the project,
+    # if given) and the table's own name.
+    #
+    # ### Parameters:
+    #     - table: String.t(). `dataset.table` or `project.dataset.table`.
+    #
+    # ### Returns:
+    #     - {String.t(), String.t()}. `{"project.dataset" | "dataset", "table"}`.
+    #
+    # ### Raises:
+    #     - ArgumentError. If `table` doesn't have that shape.
+    #
+    defp split_table!(table) do
+        if not Regex.match?(@table_regex, table) do
+            raise ArgumentError, "Nombre de tabla inválido: #{inspect(table)}"
+        end
+
+        {dataset, [name]} = table |> String.split(".") |> Enum.split(-1)
+        {Enum.join(dataset, "."), name}
+    end
+
+    #
+    # Lists migration files (`<version>_<slug>.exs`) in `dir` numbered above
+    # `applied_version`, sorted ascending. Other files in the directory, such as
+    # `_schema.json` or `<version>_bigquery_schema.json`, are ignored.
     #
     # ### Parameters:
     #     - dir: String.t(). The entity's migrations directory.
@@ -180,7 +241,7 @@ defmodule DataModel.Schema.Migrator do
     #     - file: String.t(). A file name (not a full path) under an entity's migrations directory.
     #
     # ### Returns:
-    #     - {pos_integer(), String.t()} | nil. `nil` for anything that doesn't start with `<digits>_`.
+    #     - {pos_integer(), String.t()} | nil. `nil` for anything that isn't `<digits>_<slug>.exs`.
     #
     defp parse_migration_file(file) do
         case Regex.run(@migration_file_regex, file) do

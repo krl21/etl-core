@@ -55,6 +55,26 @@ defmodule DataModel.Schema.MigratorTest do
         end
     end
 
+    describe "live_schema/2" do
+        test "reads the table's columns from INFORMATION_SCHEMA.COLUMNS" do
+            expect(OdbcMock, :select, fn _pid, query ->
+                assert query =~ "`project.dataset.INFORMATION_SCHEMA.COLUMNS`"
+                assert query =~ "table_name = 'fake_entity'"
+                assert query =~ "is_hidden = 'NO'"
+
+                [
+                    [column_name: "unique_id", data_type: "STRING", is_nullable: "NO", is_partitioning_column: "NO"],
+                    [column_name: "fecha", data_type: "DATE", is_nullable: "YES", is_partitioning_column: "YES", clustering_ordinal_position: "1"]
+                ]
+            end)
+
+            assert Migrator.live_schema(self(), "project.dataset.fake_entity") == [
+                %{name: "unique_id", type: "STRING", mode: "REQUIRED", partitioning: false, clustering: false},
+                %{name: "fecha", type: "DATE", mode: "NULLABLE", partitioning: true, clustering: true}
+            ]
+        end
+    end
+
     describe "migrate/5" do
         test "pending migrations before the last create_table are skipped, not run", %{priv_dir: priv_dir} do
             column = %{name: "nombre", type: "STRING", mode: "REQUIRED", description: nil}
@@ -89,6 +109,18 @@ defmodule DataModel.Schema.MigratorTest do
         test "without a pending create_table every pending migration runs in order", %{priv_dir: priv_dir} do
             column = %{name: "email", type: "STRING", mode: "NULLABLE", description: nil}
             write_migration(priv_dir, 2, "add_column_email", [%{op: :add_column, column: column}])
+
+            expect(OdbcMock, :select, fn _pid, _query -> [[{:version, "1"}]] end)
+            stub(OdbcMock, :execute, fn _pid, _statement -> :ok end)
+
+            assert {:ok, [2]} = Migrator.migrate(self(), FakeEntity, priv_dir, @control_table)
+        end
+
+        test "files that are not .exs migrations are ignored", %{priv_dir: priv_dir} do
+            column = %{name: "email", type: "STRING", mode: "NULLABLE", description: nil}
+            write_migration(priv_dir, 2, "add_column_email", [%{op: :add_column, column: column}])
+            File.write!(Path.join(priv_dir, "fake_entity/2_bigquery_schema.json"), "[]")
+            File.write!(Path.join(priv_dir, "fake_entity/_schema.json"), "[]")
 
             expect(OdbcMock, :select, fn _pid, _query -> [[{:version, "1"}]] end)
             stub(OdbcMock, :execute, fn _pid, _statement -> :ok end)
